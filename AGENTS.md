@@ -3,6 +3,7 @@
 - Run `env -u RIMWORLD_MOD_DIR ./scripts/build-quiet.sh` for the local Release build and all checks. It never deploys.
 - Set `RIMWORLD_MOD_DIR` to the RimWorld 1.7 `Mods` directory to also deploy and create the ZIP. A running game stops the deployment.
 - The command prints `ok`, or the failed step and the log path.
+- `.steam-mods.json` repeats the mod version, the package versions and the image sizes for `modctl validate` in steam-mods. Update it when they change.
 - The local build writes the public package to `.builds/package/` and tests the installer in disposable folders.
 - Keep `scripts/rimworld_deploy_guard.py` and `Source/BridgeTools/SheepHappens.BridgeTools.targets` as rendered from the steam-mods templates. Put mod-specific deploy logic in `scripts/package.py`.
 - Read `scripts/README.md` for the published SDK 2.0.0 dependency and exact interfaces.

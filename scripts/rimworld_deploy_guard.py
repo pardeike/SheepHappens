@@ -1,283 +1,362 @@
 #!/usr/bin/env python3
-"""Build a local package without rewriting the frozen root payload."""
+"""Validate and serialize a paired RimWorld mod deployment."""
 
-import hashlib
-import json
+from __future__ import annotations
+
+import argparse
 import contextlib
-import csv
+import hashlib
 import os
-from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
-import xml.etree.ElementTree as ET
-from zipfile import ZIP_DEFLATED, ZipFile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, Iterator
 
 
-ROOT = Path(__file__).resolve().parent.parent
-PUBLISHED_URL = "https://github.com/pardeike/SheepHappens/releases/download/v1.7.0.0/SheepHappens.zip"
-PUBLISHED_SHA256 = "963ea6e02e4eebfa77d37ba9ff19501b855bd260d366f792f38a35cf2be57573"
-FROZEN_ROOT = json.loads((ROOT / "scripts/frozen-payload.json").read_text())
-MUTABLE = {"About/About.xml", "About/Manifest.xml", "LoadFolders.xml", "README.md"}
-COMPANION = ROOT / "artifacts/BridgeTools/SheepHappens/SheepHappens.BridgeTools.dll"
+SAFE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+SAFE_PROPERTY = re.compile(r"^[A-Za-z0-9_.-]+$")
+# Matched against the executable name only. Command lines routinely contain
+# RimWorld install paths (including this guard's own arguments).
+RIMWORLD_EXECUTABLE = re.compile(
+    r"RimWorld(?:Win64|Linux)?(?:\.exe)?|RimWorld by Ludeon Studios",
+    re.IGNORECASE,
+)
+TARGET_FRAMEWORK = re.compile(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>")
+LEGACY_FRAMEWORK = re.compile(r"net4\d+", re.IGNORECASE)
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
+class DeployError(RuntimeError):
+    pass
 
 
-def files_under(folder):
-    return {
-        p.relative_to(ROOT).as_posix(): p.read_bytes()
-        for p in (ROOT / folder).rglob("*")
-        if p.is_file() and p.name != ".DS_Store" and not p.name.startswith("._")
-    }
+@dataclass(frozen=True)
+class DeploymentPaths:
+    logical_mods: Path
+    physical_mods: Path
+    main_destination: Path
+    bridge_root: Path
+    bridge_destination: Path
 
 
-def verify_legacy():
-    actual = {}
-    for folder in ("1.2", "1.3", "1.4", "1.6", "Sounds", "Textures"):
-        actual.update(files_under(folder))
-    actual["About/Preview.PNG"] = (ROOT / "About/Preview.PNG").read_bytes()
-    require(set(actual) == set(FROZEN_ROOT), "Frozen source payload has missing or additional files.")
-    for name, expected in FROZEN_ROOT.items():
-        require(hashlib.sha256(actual[name]).hexdigest() == expected, f"Frozen source file changed: {name}")
+def logical_absolute(path: Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
 
 
-def published_payload():
-    archive = ROOT / ".builds/published-v1.7.0.0.zip"
-    if not archive.exists():
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(PUBLISHED_URL, timeout=60) as response:
-            data = response.read()
-        require(hashlib.sha256(data).hexdigest() == PUBLISHED_SHA256, "Published archive checksum mismatch.")
-        archive.write_bytes(data)
-    require(hashlib.sha256(archive.read_bytes()).hexdigest() == PUBLISHED_SHA256,
-            f"Published archive checksum mismatch. Remove {archive} and retry.")
-    with ZipFile(archive) as release:
-        return {name.removeprefix("SheepHappens/"): release.read(name) for name in release.namelist()
-                if not name.endswith("/") and name.removeprefix("SheepHappens/") not in MUTABLE}
+def validate_project(path: Path) -> Path:
+    logical = logical_absolute(path)
+    if logical.suffix.casefold() != ".csproj" or not logical.is_file():
+        raise DeployError(f"Main project must be an existing .csproj file: {logical}")
+    return logical
 
 
-def package():
-    verify_legacy()
-    published = published_payload()
-    current = files_under("1.7")
-    dlls = {name for name in current if name.endswith(".dll")}
-    require(dlls == {"1.7/Assemblies/SheepHappens.dll", "1.7/Assemblies/CrossPromotion.dll"},
-            "Build 1.7 first. Its only runtime DLLs must be SheepHappens.dll and CrossPromotion.dll.")
-    current = {name: data for name, data in current.items()
-               if name in dlls or name.startswith("1.7/Defs/") and name.endswith(".xml")}
-    require("1.7/Defs/SheepHappens.xml" in current, "Missing 1.7 defs.")
-
-    version = ET.parse(ROOT / "Directory.Build.props").findtext(".//ModVersion")
-    about = ET.parse(ROOT / "About/About.xml")
-    manifest = ET.parse(ROOT / "About/Manifest.xml")
-    require(about.findtext("packageId") == "brrainz.sheephappens", "Unexpected package ID.")
-    require(about.findtext("modVersion") == manifest.findtext("version") == version,
-            "About.xml and Manifest.xml must match ModVersion.")
-    require([e.text for e in about.findall("supportedVersions/li")] == ["1.6", "1.7"],
-            "About.xml must advertise only RimWorld 1.6 and 1.7.")
-    require([e.text for e in manifest.findall("targetVersions/li")] == ["1.6.0", "1.7.0"],
-            "Manifest.xml must target RimWorld 1.6 and 1.7.")
-    load_folders = ET.parse(ROOT / "LoadFolders.xml")
-    require([e.text for e in load_folders.findall("v1.6/li")] == ["/", "1.6"], "1.6 must retain its original load folders.")
-    require([e.text for e in load_folders.findall("v1.7/li")] == ["/", "1.7"], "1.7 must load shared media and 1.7/ only.")
-
-    payload = published | current
-    for name in MUTABLE:
-        payload[name] = (ROOT / name).read_bytes()
-    destination = ROOT / ".builds/package"
-    stage = destination / "SheepHappens"
-    destination.mkdir(parents=True, exist_ok=True)
-    if stage.exists():
-        shutil.rmtree(stage)
-    for name, data in payload.items():
-        path = stage / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    output = destination / "SheepHappens.zip"
-    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
-        for name in sorted(payload):
-            archive.write(stage / name, name)
-    with ZipFile(output) as archive:
-        actual = {name: archive.read(name) for name in archive.namelist()}
-    require(actual == payload, "ZIP contents differ from the staged payload.")
-    require(all(actual[name] == data for name, data in published.items()), "Packaged 1.6 payload changed.")
-    verify_legacy()
-    return payload, published, output
+def validate_name(value: str, label: str) -> None:
+    if not SAFE_NAME.fullmatch(value):
+        raise DeployError(f"Refusing unsafe {label}: {value}")
 
 
-def read_tree(root):
-    files = {}
-    for path in root.rglob("*"):
-        require(not path.is_symlink(), f"Refusing symlink in installed payload: {path}")
-        if path.is_file() and path.name != ".DS_Store" and not path.name.startswith("._"):
-            files[path.relative_to(root).as_posix()] = path.read_bytes()
-    return files
-
-
-def deploy_root(value):
-    logical = Path(os.path.abspath(os.path.expanduser(value)))
-    require(logical.is_dir(), f"Mods directory does not exist: {logical}")
+def validate_mod_directory(path: Path, mod_name: str, bridge_name: str) -> DeploymentPaths:
+    validate_name(mod_name, "mod name")
+    validate_name(bridge_name, "BridgeTools name")
+    logical = logical_absolute(path)
+    if not logical.is_dir():
+        raise DeployError(f"RimWorld Mods directory does not exist: {logical}")
     physical = logical.resolve(strict=True)
-    require(logical.name.casefold() == physical.name.casefold() == "mods",
-            "RIMWORLD_MOD_DIR must logically and physically name an existing Mods directory.")
-    destination = physical / "SheepHappens"
-    require(not destination.is_symlink(), f"Refusing symlinked mod destination: {destination}")
-    require(not destination.exists() or destination.is_dir(), f"Not a mod directory: {destination}")
-    require(destination != ROOT and destination not in ROOT.parents, "Deployment would overwrite the source checkout.")
-    require(not (physical / "SheepHappens.zip").is_symlink(), "Refusing symlinked ZIP destination.")
+    home = Path.home().resolve()
+    if (
+        physical == Path(physical.anchor)
+        or physical == home
+        or physical.parent == Path(physical.anchor)
+    ):
+        raise DeployError(f"Refusing unsafe RimWorld Mods directory: {physical}")
+    if logical.name.casefold() != "mods" or physical.name.casefold() != "mods":
+        raise DeployError(
+            "RimWorld deploy root must logically and physically be a directory "
+            f"named Mods: {logical} -> {physical}"
+        )
+
+    # A common macOS setup exposes the same physical Mods directory through both
+    # an app bundle and a *-UserData alias. The logical parent controls where the
+    # sibling BridgeTools directory lands, so this alias is too ambiguous to use.
+    if logical.parent.name.endswith("-UserData"):
+        base = logical.parent.name[: -len("-UserData")]
+        app_mods = logical.parent.parent / f"{base}.app" / "Mods"
+        if app_mods.is_dir() and app_mods.resolve(strict=True) == physical:
+            raise DeployError(
+                "Ambiguous macOS Mods alias: use the canonical .app/Mods path "
+                f"instead of {logical}"
+            )
+
+    main_destination = logical / mod_name
+    bridge_root = logical.parent / "BridgeTools"
+    bridge_destination = bridge_root / bridge_name
+    for destination, label in (
+        (main_destination, "mod destination"),
+        (bridge_destination, "BridgeTools destination"),
+    ):
+        if destination.is_symlink():
+            raise DeployError(f"Refusing symlinked {label}: {destination}")
+        if destination.exists() and not destination.is_dir():
+            raise DeployError(f"{label.title()} is not a directory: {destination}")
+    if bridge_root.is_symlink():
+        raise DeployError(f"Refusing symlinked BridgeTools root: {bridge_root}")
+    if bridge_root.exists() and not bridge_root.is_dir():
+        raise DeployError(f"BridgeTools root is not a directory: {bridge_root}")
+
+    return DeploymentPaths(
+        logical_mods=logical,
+        physical_mods=physical,
+        main_destination=main_destination,
+        bridge_root=bridge_root,
+        bridge_destination=bridge_destination,
+    )
+
+
+def validate_runtime_root(paths: DeploymentPaths, project: Path) -> None:
+    """Pick the Mods path whose sibling BridgeTools the target game reads.
+
+    On macOS, RimWorld 1.7 (.NET) runs from <install>/RimWorld.app and reads
+    <install>/Mods and <install>/BridgeTools, while the Unity build (1.6 and
+    older) reads RimWorldMac.app/Mods and RimWorldMac.app/BridgeTools. Both Mods
+    paths may resolve to one physical directory, so only the project's target
+    framework decides which logical path deploys the companion correctly.
+    """
+    match = TARGET_FRAMEWORK.search(project.read_text(errors="replace"))
+    if not match:
+        return
+    framework = match.group(1)
+    legacy = bool(LEGACY_FRAMEWORK.fullmatch(framework))
+    logical = paths.logical_mods
     if logical.parent.suffix.casefold() == ".app":
         outer = logical.parent.parent / "Mods"
-        require(not outer.is_dir() or outer.resolve() != physical,
-                f"RimWorld 1.7 uses the game-root Mods path. Set RIMWORLD_MOD_DIR={outer}")
-    if logical.parent.name.endswith("-UserData"):
-        app_mods = logical.parent.parent / (logical.parent.name.removesuffix("-UserData") + ".app") / "Mods"
-        require(not app_mods.is_dir() or app_mods.resolve() != physical,
-                "Refusing ambiguous UserData Mods alias. Use the game-root Mods path.")
-    return logical, destination
-
-
-def bridge_destination(mods):
-    root = mods.parent / "BridgeTools"
-    destination = root / "SheepHappens"
-    for path in (root, destination):
-        require(not path.is_symlink(), f"Refusing symlinked BridgeTools path: {path}")
-        require(not path.exists() or path.is_dir(), f"Not a BridgeTools directory: {path}")
-    files = read_tree(destination) if destination.exists() else {}
-    require(set(files) <= {"SheepHappens.BridgeTools.dll"}, "Unexpected files in the SheepHappens companion bundle.")
-    return destination
-
-
-def ensure_stopped():
-    command = ["tasklist", "/FO", "CSV", "/NH"] if os.name == "nt" else ["ps", "-A", "-o", "pid=,comm="]
-    result = subprocess.run(command, capture_output=True, text=True)
-    require(result.returncode == 0, "Cannot determine whether RimWorld is running. Deployment refused.")
-    if os.name == "nt":
-        names = [row[0] for row in csv.reader(result.stdout.splitlines()) if row]
-    else:
-        names = [line.strip().split(None, 1)[1] for line in result.stdout.splitlines() if len(line.strip().split(None, 1)) == 2]
-    pattern = r"RimWorld(?:Win64|Linux)?(?:\.exe)?|RimWorld by Ludeon Studios"
-    require(not any(re.fullmatch(pattern, Path(name).name, re.IGNORECASE) for name in names),
-            "RimWorld is running. Deployment refused. This workflow never stops the game.")
-
-
-def verify_installed_legacy(destination, published):
-    if not destination.exists():
+        if (
+            not legacy
+            and outer.is_dir()
+            and outer.resolve(strict=True) == paths.physical_mods
+        ):
+            raise DeployError(
+                f"{framework} mods run in the .NET RimWorld build, which reads "
+                f"mods and BridgeTools from {outer.parent}; set RIMWORLD_MOD_DIR={outer}"
+            )
         return
-    installed = read_tree(destination)
-    legacy = {name: data for name, data in installed.items()
-              if name in published or name.startswith(("1.2/", "1.3/", "1.4/", "1.6/", "Sounds/", "Textures/"))}
-    for name, expected in published.items():
-        require(legacy.get(name) == expected,
-                f"Installed frozen 1.6 file differs or is missing: {destination / name}. No files were changed.")
-    require(set(legacy) == set(published), "Installed frozen 1.6 payload has additional files. No files were changed.")
+    if legacy:
+        for app in sorted(logical.parent.glob("*.app")):
+            app_mods = app / "Mods"
+            if app_mods.is_dir() and app_mods.resolve(strict=True) == paths.physical_mods:
+                raise DeployError(
+                    f"{framework} mods run in the Unity RimWorld build, which reads "
+                    f"BridgeTools from {app}; set RIMWORLD_MOD_DIR={app_mods}"
+                )
+
+
+def lock_path(paths: DeploymentPaths, mod_name: str) -> Path:
+    digest = hashlib.sha256(
+        f"{paths.physical_mods}\n{mod_name}\n".encode()
+    ).hexdigest()
+    return Path(tempfile.gettempdir()) / f"steam-mods-deploy-{digest}.lock"
+
+
+def try_lock(handle: BinaryIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def unlock(handle: BinaryIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
-def deployment_lock(mods):
-    digest = hashlib.sha256(f"{mods.resolve()}\nSheepHappens\n".encode()).hexdigest()
-    path = Path(tempfile.gettempdir()) / f"steam-mods-deploy-{digest}.lock"
-    require(not path.is_symlink(), f"Refusing symlinked deployment lock: {path}")
+def deployment_lock(paths: DeploymentPaths, mod_name: str) -> Iterator[Path]:
+    path = lock_path(paths, mod_name)
     with path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Closing the handle releases the lock, including after cancellation.
-        yield
+        try:
+            try_lock(handle)
+        except (BlockingIOError, OSError) as exc:
+            raise DeployError(
+                f"Another deploy already holds the global lock {path}"
+            ) from exc
+        try:
+            yield path
+        finally:
+            unlock(handle)
 
 
-def check_deploy(value, build_bridge_tools=True):
-    mods, destination = deploy_root(value)
-    ensure_stopped()
-    verify_installed_legacy(destination, published_payload())
-    if build_bridge_tools:
-        bridge_destination(mods)
+def executable_name(line: str) -> str:
+    if os.name == "nt":
+        # tasklist CSV: "Image Name","PID",...
+        return line.split('","', 1)[0].strip('"')
+    parts = line.strip().split(None, 1)
+    return Path(parts[1]).name if len(parts) == 2 else ""
 
 
-def atomic_write(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def running_rimworld() -> str:
+    command = (
+        ["tasklist", "/FO", "CSV", "/NH"]
+        if os.name == "nt"
+        else ["ps", "-A", "-o", "pid=,comm="]
+    )
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise DeployError(
+            "Could not determine whether RimWorld is running: "
+            + (result.stderr or result.stdout).strip()
+        )
+    return "\n".join(
+        line
+        for line in result.stdout.splitlines()
+        if RIMWORLD_EXECUTABLE.fullmatch(executable_name(line))
+    )
+
+
+def ensure_stopped() -> None:
+    if running := running_rimworld():
+        raise DeployError(
+            "RimWorld is running; stop it through the repository-supported "
+            f"workflow before deploying:\n{running}"
+        )
+
+
+def run_inner(
+    paths: DeploymentPaths,
+    project: Path,
+    configuration: str,
+    platform: str,
+    mod_name: str,
+    build_bridge_tools: str,
+) -> None:
+    for value, label in ((configuration, "configuration"), (platform, "platform")):
+        if not SAFE_PROPERTY.fullmatch(value):
+            raise DeployError(f"Refusing unsafe {label}: {value}")
+    if build_bridge_tools.casefold() not in {"true", "false"}:
+        raise DeployError(
+            f"BuildBridgeTools must be true or false: {build_bridge_tools}"
+        )
+    command = [
+        "dotnet",
+        "msbuild",
+        str(project),
+        "-nologo",
+        "-verbosity:quiet",
+        "-consoleloggerparameters:ErrorsOnly",
+        "/target:_CopyToRimworldUnlocked",
+        f"/property:RIMWORLD_MOD_DIR={paths.logical_mods}",
+        f"/property:Configuration={configuration}",
+        f"/property:Platform={platform}",
+        "/property:RimworldDeployGuardInner=true",
+        f"/property:ModFileName={mod_name}",
+        f"/property:BuildBridgeTools={build_bridge_tools.casefold()}",
+    ]
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        raise DeployError(
+            f"Guarded deployment failed with exit code {result.returncode}"
+        )
+
+
+def verify_pair(
+    paths: DeploymentPaths,
+    mod_name: str,
+    bridge_name: str,
+    build_bridge_tools: str,
+) -> None:
+    # Mods that keep frozen folders for older RimWorld versions ship one main
+    # assembly per version folder; at least one must exist.
+    main_dlls = sorted(
+        paths.main_destination.glob(f"*/Assemblies/{mod_name}.dll")
+    )
+    if not main_dlls:
+        raise DeployError(
+            "Guarded deployment did not produce a main assembly under "
+            f"{paths.main_destination}"
+        )
+    if build_bridge_tools.casefold() == "true":
+        bridge_dll = paths.bridge_destination / f"{bridge_name}.BridgeTools.dll"
+        if not bridge_dll.is_file():
+            raise DeployError(f"Guarded paired deployment is missing {bridge_dll}")
+
+
+def deploy(args: argparse.Namespace) -> None:
+    project = validate_project(args.project)
+    paths = validate_mod_directory(args.mods_dir, args.mod_name, args.bridge_name)
+    validate_runtime_root(paths, project)
+    with deployment_lock(paths, args.mod_name):
+        # This check deliberately lives inside the cross-process lock. No second
+        # deploy can pass validation and race a running-game check outside it.
+        ensure_stopped()
+        run_inner(
+            paths,
+            project,
+            args.configuration,
+            args.platform,
+            args.mod_name,
+            args.build_bridge_tools,
+        )
+        verify_pair(
+            paths,
+            args.mod_name,
+            args.bridge_name,
+            args.build_bridge_tools,
+        )
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser()
+    sub = result.add_subparsers(dest="command", required=True)
+    validate = sub.add_parser("validate")
+    validate.add_argument("mods_dir", type=Path)
+    validate.add_argument("project", type=Path)
+    validate.add_argument("mod_name")
+    validate.add_argument("bridge_name")
+
+    deploy_parser = sub.add_parser("deploy")
+    deploy_parser.add_argument("mods_dir", type=Path)
+    deploy_parser.add_argument("project", type=Path)
+    deploy_parser.add_argument("configuration")
+    deploy_parser.add_argument("platform")
+    deploy_parser.add_argument("mod_name")
+    deploy_parser.add_argument("bridge_name")
+    deploy_parser.add_argument("build_bridge_tools")
+    sub.add_parser("check-stopped")
+    return result
+
+
+def main() -> int:
+    args = parser().parse_args()
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def deploy(value, build_bridge_tools=True):
-    mods, destination = deploy_root(value)
-    with deployment_lock(mods):
-        ensure_stopped()
-        verify_installed_legacy(destination, published_payload())
-        bridge = bridge_destination(mods) if build_bridge_tools else None
-        if bridge is not None:
-            require(COMPANION.is_file(), "Build the matching SheepHappens companion before deploying.")
-            require(set(read_tree(COMPANION.parent)) == {COMPANION.name}, "Companion output contains extra files or dependency DLLs.")
-        payload, published, archive = package()
-        installed = read_tree(destination) if destination.exists() else {}
-        unexpected = set(installed) - set(payload)
-        require(not unexpected, f"Installed payload has unexpected files: {', '.join(sorted(unexpected))}. No files were changed.")
-        ensure_stopped()
-        if not destination.exists():
-            # Install the complete initial payload in one directory rename.
-            with tempfile.TemporaryDirectory(prefix=".SheepHappens-", dir=mods) as temporary:
-                stage = Path(temporary) / "SheepHappens"
-                for name, data in payload.items():
-                    path = stage / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-                stage.rename(destination)
+        if args.command == "validate":
+            project = validate_project(args.project)
+            paths = validate_mod_directory(args.mods_dir, args.mod_name, args.bridge_name)
+            validate_runtime_root(paths, project)
+        elif args.command == "check-stopped":
+            ensure_stopped()
         else:
-            for name, data in payload.items():
-                if name not in published and installed.get(name) != data:
-                    atomic_write(destination / name, data)
-        require(read_tree(destination) == payload, "Installed files differ from the verified package.")
-        verify_installed_legacy(destination, published)
-        if bridge is not None:
-            companion_bytes = COMPANION.read_bytes()
-            installed_companion = bridge / COMPANION.name
-            if not installed_companion.is_file() or installed_companion.read_bytes() != companion_bytes:
-                atomic_write(installed_companion, companion_bytes)
-            require(read_tree(bridge) == {COMPANION.name: companion_bytes}, "Installed companion differs from this build.")
-        atomic_write(mods / "SheepHappens.zip", archive.read_bytes())
-        with ZipFile(mods / "SheepHappens.zip") as deployed_zip:
-            require({name: deployed_zip.read(name) for name in deployed_zip.namelist()} == read_tree(destination),
-                    "Deployment ZIP differs from installed files.")
-        verify_legacy()
+            deploy(args)
+        return 0
+    except (DeployError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    try:
-        action = sys.argv[1:]
-        if action == ["verify-legacy"]:
-            verify_legacy()
-        elif action == ["package"]:
-            package()
-        elif len(action) == 4 and action[0] in {"check-deploy", "deploy"}:
-            logical_mods = Path(os.path.abspath(os.path.expanduser(action[1])))
-            supplied_bridge_root = Path(os.path.abspath(action[3]))
-            require(supplied_bridge_root == logical_mods.parent / "BridgeTools",
-                    "The companion root must be the selected Mods directory's sibling BridgeTools directory.")
-            require(action[2] in {"true", "false"}, "BuildBridgeTools must be true or false.")
-            command = check_deploy if action[0] == "check-deploy" else deploy
-            command(action[1], action[2] == "true")
-        else:
-            raise ValueError("Usage: rimworld_deploy_guard.py verify-legacy|package|check-deploy MODS true|false BRIDGE_ROOT|deploy MODS true|false BRIDGE_ROOT")
-    except (OSError, ValueError) as error:
-        print(f"error: SheepHappens: {error}", file=sys.stderr)
-        sys.exit(1)
+    raise SystemExit(main())

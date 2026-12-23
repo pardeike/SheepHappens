@@ -1,12 +1,13 @@
 # Build, package, and install
 
-Run `./scripts/build-quiet.sh -c Release` for the normal workflow.
-With `RIMWORLD_MOD_DIR` unset or empty, it builds the main DLL and matching companion locally.
-With `RIMWORLD_MOD_DIR` set, it also installs the pair and creates a verified public ZIP.
+Run `env -u RIMWORLD_MOD_DIR ./scripts/build-quiet.sh` for a local build.
+It builds the main DLL and the matching companion, writes the public package and runs the delivery tests.
+The default configuration is Release.
+If `RIMWORLD_MOD_DIR` is set, the command installs the pair and creates a verified public ZIP instead of the local package and tests.
 The supplied directory must already exist and must logically and physically be named Mods.
 
 ```sh
-RIMWORLD_MOD_DIR="/path/to/RimWorld/Mods" ./scripts/build-quiet.sh -c Release
+RIMWORLD_MOD_DIR="/path/to/RimWorld/Mods" ./scripts/build-quiet.sh
 ```
 
 The paired destinations derive from that single root:
@@ -16,10 +17,10 @@ The paired destinations derive from that single root:
 - `Mods/SheepHappens.zip`, verified against the complete installed public mod
 
 On macOS, use the RimWorld 1.7 game-root Mods directory.
-The guard rejects the old app-bundle alias and an ambiguous UserData alias that would separate the companion from its host.
-It rejects symlinked destinations and symlinks inside installed payloads.
-A global operating-system lock uses the physical Mods path and mod name to serialize deployment across checkouts.
-The guard checks that RimWorld is stopped while holding the lock.
+`scripts/rimworld_deploy_guard.py` is the deploy guard that the mods share. Its source is the steam-mods template.
+It rejects the old app-bundle alias, an ambiguous UserData alias and symlinked destinations.
+It holds a global lock for the physical Mods path and the mod name, and it checks inside the lock that RimWorld is stopped.
+Then it runs the `_CopyToRimworldUnlocked` target, which calls `scripts/package.py deploy`.
 This workflow never starts or stops the game.
 
 Both projects target .NET 10 and AnyCPU with SDK 10.0.400.
@@ -35,31 +36,20 @@ The companion references the SDK with `PrivateAssets="all"` and `ExcludeAssets="
 RimBridgeServer supplies the runtime SDK assembly.
 The companion output and deployed bundle must contain only `SheepHappens.BridgeTools.dll`.
 
-The compatible dependencies checked on 2026-10-31 are Krafs 1.7.4990-unstable, Harmony references 3.0.0-rc.4, CrossPromotion 1.1.2, TaskPubliciser 1.0.3, and the published SDK 2.0.0.
+The project files own the package versions.
 
 ## Local package and checks
 
-Run `./scripts/build-quiet.sh -c Release --package` for a public package without deployment.
-This mode clears inherited deployment settings and sets `BuildBridgeTools=false`.
-It skips the companion build and does not inspect or change game state.
-Outputs are `.builds/package/SheepHappens/` and `.builds/package/SheepHappens.zip`.
-The public ZIP contains no new companion or SDK DLL.
-The direct MSBuild equivalent is:
-
-```sh
-dotnet build Source/SheepHappens.csproj -c Release -t:PackageMod -p:RIMWORLD_MOD_DIR= -p:BuildBridgeTools=false
-```
-
-Run `./scripts/build-quiet.sh -c Release --check` to build both DLLs, package, and run isolated workflow tests.
-This mode clears the configured deployment root.
-Tests use disposable Mods and sibling BridgeTools directories under `.builds/`.
-The native integration tests simulate process lists and cover running-game refusal separately.
+A local build writes `.builds/package/SheepHappens/` and `.builds/package/SheepHappens.zip`.
+The public ZIP contains no companion or SDK DLL.
+The tests use disposable Mods and sibling BridgeTools directories under `.builds/`.
+The native integration tests simulate process lists and cover the refusal of a running game.
 They do not launch, stop, or connect to the game.
 
-All quiet commands print `ok` only after every requested step and required verification succeeds.
+The command prints `ok` only after every step succeeds.
 Full output goes to `.builds/build.log`.
 Failures identify the failed step, diagnostic, and log path.
-Cancellation stops the active build process and its children.
+Cancellation stops the active build process.
 
 ## Frozen published payload
 

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import rimworld_deploy_guard as workflow
+import package as workflow
 
 
 class DeploymentTests(unittest.TestCase):
@@ -37,9 +37,6 @@ class DeploymentTests(unittest.TestCase):
         for name, data in published.items():
             self.assertEqual((self.destination / name).read_bytes(), data)
         self.assert_matches_zip()
-        companion = self.mods.parent / "BridgeTools/SheepHappens/SheepHappens.BridgeTools.dll"
-        self.assertEqual(companion.read_bytes(), workflow.COMPANION.read_bytes())
-        self.assertEqual(set(workflow.read_tree(companion.parent)), {companion.name})
         with ZipFile(self.mods / "SheepHappens.zip") as archive:
             names = archive.namelist()
             self.assertIn("1.6/Assemblies/RimBridgeServer.Annotations.dll", names)
@@ -110,19 +107,9 @@ class DeploymentTests(unittest.TestCase):
         elsewhere = self.mods.parent / "untouched"
         elsewhere.mkdir()
         self.destination.symlink_to(elsewhere, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "symlinked mod destination"):
+        with self.assertRaisesRegex(workflow.DeployError, "symlinked mod destination"):
             self.deploy_stopped()
         self.assertEqual(list(elsewhere.iterdir()), [])
-
-    def test_invalid_root_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "existing Mods directory"):
-            workflow.deploy_root(str(self.mods.parent))
-
-    def test_concurrent_deploy_is_rejected(self):
-        with workflow.deployment_lock(self.mods):
-            with self.assertRaises(OSError):
-                with workflow.deployment_lock(self.mods):
-                    self.fail("A second installer acquired the same lock.")
 
     def test_running_game_refuses_install(self):
         with patch.object(workflow, "ensure_stopped", side_effect=ValueError("RimWorld is running")):
@@ -130,10 +117,9 @@ class DeploymentTests(unittest.TestCase):
                 workflow.deploy(str(self.mods))
         self.assertFalse(self.destination.exists())
 
-    def test_public_install_omits_new_companion_but_preserves_old_annotations(self):
+    def test_public_install_preserves_old_annotations(self):
         with patch.object(workflow, "ensure_stopped"):
-            workflow.deploy(str(self.mods), build_bridge_tools=False)
-        self.assertFalse((self.mods.parent / "BridgeTools").exists())
+            workflow.deploy(str(self.mods), with_companion=False)
         self.assertEqual((self.destination / "1.6/Assemblies/RimBridgeServer.Annotations.dll").read_bytes(),
                          workflow.published_payload()["1.6/Assemblies/RimBridgeServer.Annotations.dll"])
         self.assert_matches_zip()
@@ -141,6 +127,7 @@ class DeploymentTests(unittest.TestCase):
     def test_unexpected_companion_sdk_refuses_all_payload_changes(self):
         self.deploy_stopped()
         bundle = self.mods.parent / "BridgeTools/SheepHappens"
+        bundle.mkdir(parents=True)
         (bundle / "RimBridgeServer.Sdk.dll").write_bytes(b"must be supplied by the host")
         before = self.snapshot(), workflow.read_tree(bundle)
         with self.assertRaisesRegex(ValueError, "Unexpected files"):
@@ -152,14 +139,6 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "matching SheepHappens companion"):
                 self.deploy_stopped()
         self.assertFalse(self.destination.exists())
-
-    def test_old_macos_alias_is_rejected(self):
-        app = self.mods.parent / "RimWorldMac.app"
-        app.mkdir()
-        alias = app / "Mods"
-        alias.symlink_to(self.mods, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "game-root Mods path"):
-            workflow.deploy_root(str(alias))
 
     def native_build(self, game_running=False, package_only=False):
         # A simulated process list keeps this isolated install independent of a live game.
@@ -185,7 +164,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.destination.is_dir())
         self.assert_matches_zip()
-        workflow.verify_legacy()
+        companion = self.mods.parent / "BridgeTools/SheepHappens/SheepHappens.BridgeTools.dll"
+        self.assertEqual(companion.read_bytes(), workflow.COMPANION.read_bytes())
+        self.assertEqual(set(workflow.read_tree(companion.parent)), {companion.name})
+        workflow.verify()
 
     @unittest.skipIf(os.name == "nt", "The process-list fixture requires a POSIX shell.")
     def test_normal_build_reports_running_game_without_installing(self):
@@ -200,23 +182,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.destination.exists())
         self.assertFalse((self.mods / "SheepHappens.zip").exists())
-
-
-class ProcessGuardTests(unittest.TestCase):
-    @unittest.skipIf(os.name == "nt", "These fixtures use ps output.")
-    def test_game_executables_are_detected(self):
-        for name in ("RimWorld", "RimWorldLinux", "RimWorldWin64.exe", "RimWorld by Ludeon Studios"):
-            with self.subTest(name=name):
-                result = subprocess.CompletedProcess([], 0, f"123 /games/{name}\n", "")
-                with patch.object(workflow.subprocess, "run", return_value=result):
-                    with self.assertRaisesRegex(ValueError, "RimWorld is running"):
-                        workflow.ensure_stopped()
-
-    def test_failed_process_inspection_refuses_deployment(self):
-        result = subprocess.CompletedProcess([], 1, "", "inspection failed")
-        with patch.object(workflow.subprocess, "run", return_value=result):
-            with self.assertRaisesRegex(ValueError, "Cannot determine"):
-                workflow.ensure_stopped()
 
 
 if __name__ == "__main__":

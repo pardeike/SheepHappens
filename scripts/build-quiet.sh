@@ -1,78 +1,68 @@
 #!/usr/bin/env bash
+# Builds the project in Source/, checks the frozen payload, writes the package and
+# runs the delivery tests in disposable folders. The default configuration is Release.
+# With RIMWORLD_MOD_DIR set, the deploy guard installs the mod instead of the tests.
+# Prints "ok", or the failed step and the log path.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 export PYTHONDONTWRITEBYTECODE=1
+project="$(ls Source/*.csproj)"
 mkdir -p .builds
 log="$root/.builds/build.log"
 exec 3>&1
 exec >"$log" 2>&1
-step="verify frozen payload"
-trap 'status=$?; if (( status != 0 )); then printf "Failed: %s (exit %s). Log: %s\n" "$step" "$status" "$log" >&3; tail -25 "$log" >&3; fi' EXIT
-build_pid=""
-cancel() {
-    if [[ -n "$build_pid" ]]; then
-        kill -TERM "$build_pid" 2>/dev/null || true
-        wait "$build_pid" 2>/dev/null || true
-    fi
-    exit "$1"
+step="arguments"
+child=""
+finish() {
+	local status=$?
+	if ((status == 0)); then
+		printf 'ok\n' >&3
+	else
+		printf 'Failed: %s (exit %s). Log: %s\n' "$step" "$status" "$log" >&3
+		tail -25 "$log" >&3
+	fi
 }
+cancel() {
+	if [[ -n "$child" ]]; then
+		kill -TERM "$child" 2>/dev/null || true
+		wait "$child" 2>/dev/null || true
+	fi
+	exit "$1"
+}
+run() {
+	step="$1"
+	shift
+	"$@" &
+	child=$!
+	wait "$child"
+	child=""
+}
+trap finish EXIT
 trap 'cancel 130' INT
 trap 'cancel 143' TERM
 
-package=false
-check=false
-args=(build Source/SheepHappens.csproj -v:q --disable-build-servers)
+args=()
+configuration=(-c Release)
 for arg in "$@"; do
-    if [[ "$arg" == "--check" ]]; then
-        check=true
-        package=true
-    elif [[ "$arg" == "--package" ]]; then
-        package=true
-    else
-        if [[ "$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')" == *rimworld_mod_dir* ]]; then
-            printf 'Set RIMWORLD_MOD_DIR in the environment, not as an MSBuild argument.\n' >&2
-            exit 2
-        fi
-        args+=("$arg")
-    fi
+	case "$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')" in
+		*rimworld_mod_dir*)
+			printf 'Set RIMWORLD_MOD_DIR in the environment, not as an MSBuild argument.\n'
+			exit 2
+			;;
+		-c | -c[:=]* | --configuration* | *configuration=*) configuration=() ;;
+	esac
+	args+=("$arg")
 done
-python3 scripts/rimworld_deploy_guard.py verify-legacy
-step="build 1.7"
-if "$package"; then
-    step="build and package 1.7"
-    args+=(-t:PackageMod -p:RIMWORLD_MOD_DIR=)
-    if ! "$check"; then args+=(-p:BuildBridgeTools=false); fi
-elif [[ -n "${RIMWORLD_MOD_DIR:-}" ]]; then
-    step="build, deploy and verify package"
+build=(dotnet build "$project" --nologo -v:q ${configuration[@]+"${configuration[@]}"} ${args[@]+"${args[@]}"})
+
+run "frozen payload" python3 scripts/package.py verify
+if [[ -n "${RIMWORLD_MOD_DIR:-}" ]]; then
+	run "deployment preflight" python3 scripts/rimworld_deploy_guard.py check-stopped
+	run "build, deploy and package" "${build[@]}"
+else
+	run "build and package" "${build[@]}" -t:PackageMod
+	run "delivery tests" python3 -m unittest discover -s scripts -p test_workflow.py
 fi
-python3 - "${args[@]}" <<'PY' &
-import os
-import signal
-import subprocess
-import sys
-
-process = subprocess.Popen(["dotnet", *sys.argv[1:]], start_new_session=True)
-
-def cancel(signum, frame):
-    try:
-        os.killpg(process.pid, signum)
-    except ProcessLookupError:
-        pass
-
-signal.signal(signal.SIGINT, cancel)
-signal.signal(signal.SIGTERM, cancel)
-status = process.wait()
-sys.exit(status if status >= 0 else 128 - status)
-PY
-build_pid=$!
-wait "$build_pid"
-build_pid=""
-if "$check"; then
-    step="check packaging and isolated deployment"
-    python3 -m unittest discover -s scripts -p test_workflow.py
-fi
-step="verify frozen payload after build"
-python3 scripts/rimworld_deploy_guard.py verify-legacy
-printf 'ok\n' >&3
+run "frozen payload after the build" python3 scripts/package.py verify

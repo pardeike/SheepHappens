@@ -11,9 +11,6 @@
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
         <GenerateDependencyFile>false</GenerateDependencyFile>
         <NoWarn>$(NoWarn);NU1701</NoWarn>
-        <PythonCommand Condition="'$(PythonCommand)' == ''">python3</PythonCommand>
-        <BuildBridgeTools Condition="'$(BuildBridgeTools)' == ''">true</BuildBridgeTools>
-        <GlobalBridgeToolsDir Condition="'$(RIMWORLD_MOD_DIR)' != ''">$([MSBuild]::NormalizeDirectory('$(RIMWORLD_MOD_DIR)\..\BridgeTools'))</GlobalBridgeToolsDir>
 		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 		<Version>$(ModVersion)</Version>
 		<AssemblyVersion>$(ModVersion)</AssemblyVersion>
@@ -39,7 +36,6 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<Compile Remove="BridgeTools\**\*.cs" />
         <Content Include="..\Directory.Build.props">
 			<Link>%(Filename)%(Extension)</Link>
 		</Content>
@@ -95,24 +91,23 @@
     </PropertyGroup>
     <Error Condition="'$(CurrentOutputDirectory)' != '$(ExpectedOutputDirectory)' Or '$(CurrentTargetDirectory)' != '$(ExpectedOutputDirectory)'" Text="Build output must stay in 1.7/Assemblies. Older payloads are frozen." />
     <Error Condition="'$(PlatformTarget)' != 'AnyCPU'" Text="RimWorld 1.7 requires the AnyCPU build." />
-    <Error Condition="'$(BuildBridgeTools)' != 'true' And '$(BuildBridgeTools)' != 'false'" Text="BuildBridgeTools must be true or false." />
-    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; verify-legacy" />
-    <Exec Condition="'$(RIMWORLD_MOD_DIR)' != ''" Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; check-deploy &quot;$(RIMWORLD_MOD_DIR)&quot; $(BuildBridgeTools) &quot;$(GlobalBridgeToolsDir)&quot;" />
+    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; verify" />
+    <!-- Fail before compiling. The guard repeats the running-game check inside its deploy lock. -->
+    <Exec Condition="'$(RIMWORLD_MOD_DIR)' != ''" Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; check-stopped" />
+    <Exec Condition="'$(RIMWORLD_MOD_DIR)' != ''" Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; check-deploy &quot;$(RIMWORLD_MOD_DIR)&quot; $(BuildBridgeTools)" />
   </Target>
-  <Target Name="BuildCompanion" Condition="'$(BuildBridgeTools)' == 'true'">
-    <Exec Command="dotnet restore &quot;$(MSBuildProjectDirectory)/BridgeTools/SheepHappens.BridgeTools.csproj&quot; --nologo --verbosity quiet" />
-    <MSBuild Projects="$(MSBuildProjectDirectory)/BridgeTools/SheepHappens.BridgeTools.csproj" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform);SheepHappensAssemblyPath=$(TargetPath)" />
-  </Target>
-  <Target Name="PostBuildAction" AfterTargets="Build" DependsOnTargets="BuildCompanion">
+  <Target Name="PostBuildAction" AfterTargets="Build">
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)/../About/About.xml" Query="//ModMetaData/modVersion" Value="$(ModVersion)" />
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)/../About/Manifest.xml" Query="//Manifest/version" Value="$(ModVersion)" />
     <Copy SourceFiles="$(PkgBrrainz_RimWorld_CrossPromotion)/lib/net472/CrossPromotion.dll" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
-    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; verify-legacy" />
   </Target>
-  <Target Name="CopyToRimworld" AfterTargets="PostBuildAction" Condition="'$(RIMWORLD_MOD_DIR)' != ''">
-    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; deploy &quot;$(RIMWORLD_MOD_DIR)&quot; $(BuildBridgeTools) &quot;$(GlobalBridgeToolsDir)&quot;" />
+  <Target Name="PackageMod" DependsOnTargets="Build;BuildBridgeTools">
+    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; package" />
   </Target>
-  <Target Name="PackageMod" DependsOnTargets="Build">
-    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/rimworld_deploy_guard.py&quot; package" />
+  <!-- rimworld_deploy_guard.py runs this target while it holds the deploy lock. The imported targets then copy the companion. -->
+  <Target Name="_CopyToRimworldUnlocked" Condition="'$(RIMWORLD_MOD_DIR)' != '' And '$(RimworldDeployGuardInner)' == 'true'">
+    <Exec Command="&quot;$(PythonCommand)&quot; &quot;$(MSBuildProjectDirectory)/../scripts/package.py&quot; deploy &quot;$(RIMWORLD_MOD_DIR)&quot; $(BuildBridgeTools)" />
   </Target>
+  <!-- Import after PostBuildAction so the deploy runs after CrossPromotion.dll and the version metadata are in place. -->
+  <Import Project="BridgeTools/SheepHappens.BridgeTools.targets" />
 </Project>
